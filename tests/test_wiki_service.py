@@ -49,15 +49,52 @@ class FakeLLM:
         return [0.2] * 4
 
 
+class FakeGenRepo(FakeRepo):
+    """生成批次仓库：默认返回固定批次 g1，记录 create/mark_done 调用。"""
+    def __init__(self, generation_id="g1"):
+        super().__init__()
+        self.generation_id = generation_id
+
+    def get_latest(self, user_id):
+        self.calls.append(("get_latest", (user_id,), {}))
+        return {"id": self.generation_id, "title": "《测试文档》", "page_count": 2,
+                "status": "ready", "timings": {}, "created_at": None}
+
+    def get_by_id(self, generation_id):
+        self.calls.append(("get_by_id", (generation_id,), {}))
+        return {"id": generation_id, "title": "《测试文档》", "page_count": 2,
+                "status": "ready", "timings": {}, "created_at": None}
+
+    def create(self, user_id, title, document_names):
+        self.calls.append(("create", (user_id, title, document_names), {}))
+        return self.generation_id
+
+    def mark_done(self, generation_id, page_count, timings=None):
+        self.calls.append(("mark_done", (generation_id, page_count), {"timings": timings}))
+        return 1
+
+    def mark_failed(self, generation_id, error_msg, timings=None):
+        self.calls.append(("mark_failed", (generation_id, error_msg), {"timings": timings}))
+        return 1
+
+
+class FakeDocRepo(FakeRepo):
+    def list_wiki_eligible(self, user_id):
+        self.calls.append(("list_wiki_eligible", (user_id,), {}))
+        return [{"filename": "测试文档.md"}]
+
+
 def install(fake_wiki_repo=None, fake_job_repo=None, fake_chunk_repo=None,
             fake_vs=None, fake_llm=None, fake_generate=None, fake_single=None,
-            fake_bm25=None, fake_tokenize=None):
+            fake_bm25=None, fake_tokenize=None, fake_gen_repo=None, fake_doc_repo=None):
     service.WikiPageRepository = fake_wiki_repo if fake_wiki_repo is not None else FakeRepo()
     service.WikiJobRepository = fake_job_repo if fake_job_repo is not None else FakeRepo()
+    service.WikiGenerationRepository = fake_gen_repo if fake_gen_repo is not None else FakeGenRepo()
+    service.DocumentRepository = fake_doc_repo if fake_doc_repo is not None else FakeDocRepo()
     service.ChunkRepository = fake_chunk_repo if fake_chunk_repo is not None else FakeRepo()
     service.wiki_vector_store = fake_vs if fake_vs is not None else FakeVectorStore()
     service.llm_client = fake_llm if fake_llm is not None else FakeLLM()
-    service.generate_wiki = fake_generate or (lambda user_id, on_progress=None: [])
+    service.generate_wiki = fake_generate or (lambda user_id, on_progress=None, timings=None: [])
     service.generate_single_page = fake_single or (lambda *a, **k: None)
     service.wiki_bm25_search = fake_bm25 or (lambda *a, **k: [])
     service.tokenize = fake_tokenize or (lambda text: "tok")
@@ -90,31 +127,46 @@ def test_process_full_rebuild():
     ]
     wiki_repo = FakeRepo()
     job_repo = FakeRepo()
+    gen_repo = FakeGenRepo()
     vs = FakeVectorStore()
     llm = FakeLLM()
 
-    def fake_gen(user_id, on_progress=None):
+    job_repo.get_by_id = lambda job_id: {"id": job_id, "generation_id": "g1", "status": "generating"}
+
+    def fake_gen(user_id, on_progress=None, timings=None):
         on_progress(2, 2)
+        if timings is not None:
+            timings.update({"load_s": 0.01, "cluster_s": 0.02, "naming_s": 0.03, "pages_s": 0.04})
         return drafts
-    install(wiki_repo, job_repo, fake_vs=vs, fake_llm=llm, fake_generate=fake_gen)
+    install(wiki_repo, job_repo, fake_vs=vs, fake_llm=llm, fake_generate=fake_gen, fake_gen_repo=gen_repo)
 
     service.process_wiki_generation("job1", "u1")
 
-    # 全量重建：清空旧页 + 旧向量
-    assert any(c[0] == "delete_by_user" for c in wiki_repo.calls), "应清空旧页面"
-    assert "u1" in vs.deleted_user, "应清空旧 Wiki 向量"
-    # 每页都 upsert
+    # 不再清空历史：页面写入新批次
+    assert not any(c[0] == "delete_by_user" for c in wiki_repo.calls), "不应再清空历史页面"
+    assert "u1" not in vs.deleted_user, "不应再清空历史 Wiki 向量"
+    # 每页都 upsert，并带上 generation_id
     upserts = [c for c in wiki_repo.calls if c[0] == "upsert"]
     assert len(upserts) == 2, f"应写 2 页，实际 {len(upserts)}"
     slugs_written = {c[2].get("slug") for c in upserts}
     assert slugs_written == {"rnn", "cnn"}, slugs_written
-    # 向量批量写入（2 个 ready 页）
+    assert all(c[2].get("generation_id") == "g1" for c in upserts), "页面应写入本次批次"
+    # 向量批量写入（2 个 ready 页），payload 带 generation_id
     assert len(vs.upserts) == 1, f"应批量 upsert 一次向量，实际 {len(vs.upserts)}"
     assert len(vs.upserts[0][0]) == 2, vs.upserts[0][0]
+    assert all(p.get("generation_id") == "g1" for p in vs.upserts[0][2])
     assert llm.embed_calls and len(llm.embed_calls[0]) == 2
+    # 批次标记 ready（记录页数）
+    assert any(c[0] == "mark_done" for c in gen_repo.calls), "应标记批次完成"
     # 任务标记 done，进度已上报
     assert any(c[0] == "mark_done" for c in job_repo.calls), "应标记任务 done"
     assert any(c[0] == "update_progress" for c in job_repo.calls), "应上报进度"
+    # 耗时统计随任务落库：生成器阶段 + 索引 + 总计
+    done_call = [c for c in job_repo.calls if c[0] == "mark_done"][0]
+    timings = done_call[2].get("timings") or {}
+    for key in ("load_s", "cluster_s", "naming_s", "pages_s", "index_s", "total_s"):
+        assert key in timings, f"耗时统计缺少 {key}: {timings}"
+    assert timings["pages"] == 2
 
 
 def test_submit_dedup():
@@ -130,11 +182,13 @@ def test_submit_dedup():
     assert info["job_id"] == "existing-job"
     assert not create_calls, "已有进行中任务时不应创建新任务"
 
-    # 无 active 任务时创建
+    # 无 active 任务时创建：先建批次，再建任务
     job_repo.get_active = lambda user_id: None
     info2 = service.submit_wiki_generation("u1")
     assert info2["reused"] is False
     assert info2["job_id"] == "new-job"
+    assert info2["generation_id"] == "g1", "应创建独立批次（默认保存历史）"
+    assert "测试文档" in info2["title"], f"批次标题应取文档名，实际 {info2['title']}"
     assert len(create_calls) == 1
 
 
@@ -146,7 +200,7 @@ def test_retrieve_fusion():
         {"payload": {"slug": "rnn"}, "score": 0.9},
         {"payload": {"slug": "cnn"}, "score": 0.8},
     ]
-    def fake_bm25(query, user_id, top_k=10):
+    def fake_bm25(query, user_id, top_k=10, generation_id=None):
         return [{"slug": "cnn", "rank": 1.0}]
 
     wiki_repo = FakeRepo()
@@ -165,7 +219,7 @@ def test_retrieve_fusion():
 
 def test_build_graph_filters_missing():
     wiki_repo = FakeRepo()
-    wiki_repo.get_all_by_user = lambda user_id: [
+    wiki_repo.get_all_by_generation = lambda generation_id: [
         {"slug": "a", "title": "A", "status": "ready", "outgoing_links": ["b", "ghost"]},
         {"slug": "b", "title": "B", "status": "ready", "outgoing_links": ["a"]},
     ]
@@ -185,7 +239,7 @@ def test_regenerate_page():
         "slug": "rnn", "title": "RNN", "summary": "s",
         "source_chunk_ids": ["c1", "c2"], "outgoing_links": [],
     }
-    wiki_repo.list_by_user = lambda user_id: [
+    wiki_repo.list_by_generation = lambda generation_id: [
         {"title": "RNN"}, {"title": "CNN"},
     ]
     chunk_repo = FakeRepo()
@@ -206,9 +260,11 @@ def test_regenerate_page():
 
     res = service.regenerate_page("u1", "rnn")
     assert res["status"] == "ready"
-    # 先删后插该页向量
-    assert any("u1::rnn" in ids for ids in vs.deleted_ids), vs.deleted_ids
-    assert vs.upserts and vs.upserts[0][0] == ["u1::rnn"]
+    # 先删后插该页向量（point id 在批次内稳定）
+    pid = service._page_point_id("g1", "rnn")
+    assert vs.deleted_ids == [pid], vs.deleted_ids
+    assert vs.upserts and vs.upserts[0][0] == [pid]
+    assert vs.upserts[0][2][0].get("generation_id") == "g1"
     # 写了库
     assert any(c[0] == "upsert" for c in wiki_repo.calls)
 
@@ -225,7 +281,7 @@ def test_get_page_detail_sources():
         {"qdrant_point_id": "c1", "content": "原始内容", "section": "1.1",
          "filename": "a.pdf", "chunk_index": 0},
     ]
-    wiki_repo.get_all_by_user = lambda user_id: []
+    wiki_repo.get_all_by_generation = lambda generation_id: []
     install(fake_wiki_repo=wiki_repo, fake_chunk_repo=chunk_repo)
 
     detail = service.get_page_detail("u1", "rnn")
@@ -243,7 +299,7 @@ def test_get_page_detail_backlinks():
         "paragraphs": [], "outgoing_links": [], "status": "ready",
         "source_chunk_ids": [], "error_msg": None, "updated_at": None,
     }
-    wiki_repo.get_all_by_user = lambda user_id: [
+    wiki_repo.get_all_by_generation = lambda generation_id: [
         {"slug": "a", "title": "A", "summary": "sa", "outgoing_links": ["b"]},
         {"slug": "b", "title": "B", "summary": "sb", "outgoing_links": ["a"]},
         {"slug": "c", "title": "C", "summary": "sc", "outgoing_links": ["a"]},
@@ -260,7 +316,7 @@ def test_get_page_detail_backlinks():
 if __name__ == "__main__":
     print("== Wiki service 编排测试 ==")
     results = [
-        case("process 全量重建：清旧+落库+建向量索引+任务done", test_process_full_rebuild),
+        case("process 写入新批次：保留历史+落库+建向量索引+任务done", test_process_full_rebuild),
         case("submit 任务去重", test_submit_dedup),
         case("retrieve 向量+BM25 融合排序", test_retrieve_fusion),
         case("build_graph 过滤不存在的链接", test_build_graph_filters_missing),

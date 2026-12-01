@@ -101,11 +101,28 @@ CREATE INDEX IF NOT EXISTS idx_messages_conversation_time
     ON messages (conversation_id, created_at ASC);
 
 -- ===== LLM Wiki =====
+-- Wiki 生成批次表：每次生成保存为一个批次（标题 = 参与生成的文档名），历史批次保留可回看
+CREATE TABLE IF NOT EXISTS wiki_generations (
+    id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id        UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title          TEXT NOT NULL,             -- 《文档A》等 3 篇文档
+    document_names JSONB NOT NULL DEFAULT '[]'::jsonb,  -- 参与本次生成的文档名（去扩展名）
+    page_count     INTEGER NOT NULL DEFAULT 0,
+    status         TEXT NOT NULL DEFAULT 'generating',  -- generating / ready / failed
+    error_msg      TEXT,
+    timings        JSONB,                     -- 各阶段耗时（秒）
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_wiki_gen_user ON wiki_generations (user_id, created_at DESC);
+
 -- Wiki 页面表：LLM 基于 chunks 自动生成的结构化知识页面，与原始文档解耦（文档删除不强制级联，按 source_chunk_ids 标记失效）
 CREATE TABLE IF NOT EXISTS wiki_pages (
     id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id          UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,  -- 用户隔离
-    slug             TEXT NOT NULL,          -- URL 友好标识，user_id 内唯一（中文标题直接做 slug）
+    generation_id    UUID REFERENCES wiki_generations(id) ON DELETE CASCADE,  -- 所属生成批次
+    slug             TEXT NOT NULL,          -- URL 友好标识，同一批次内唯一（中文标题直接做 slug）
     title            TEXT NOT NULL,
     summary          TEXT,                   -- 一句话定位
     content_md       TEXT NOT NULL,          -- 正文 Markdown，含 [[页面名]] 互链
@@ -119,8 +136,27 @@ CREATE TABLE IF NOT EXISTS wiki_pages (
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS uniq_wiki_user_slug ON wiki_pages (user_id, slug);
+-- 迁移：旧表补 generation_id 列，并把升级前的页面归档为一个「历史页面」批次（幂等）
+ALTER TABLE wiki_pages ADD COLUMN IF NOT EXISTS generation_id UUID REFERENCES wiki_generations(id) ON DELETE CASCADE;
+INSERT INTO wiki_generations (user_id, title, page_count, status)
+SELECT p.user_id, '历史页面（升级前）', count(*), 'ready'
+FROM wiki_pages p
+WHERE p.generation_id IS NULL
+  AND NOT EXISTS (
+      SELECT 1 FROM wiki_generations g
+      WHERE g.user_id = p.user_id AND g.title = '历史页面（升级前）'
+  )
+GROUP BY p.user_id;
+UPDATE wiki_pages p SET generation_id = g.id
+FROM wiki_generations g
+WHERE p.generation_id IS NULL
+  AND g.user_id = p.user_id
+  AND g.title = '历史页面（升级前）';
+
+DROP INDEX IF EXISTS uniq_wiki_user_slug;
+CREATE UNIQUE INDEX IF NOT EXISTS uniq_wiki_generation_slug ON wiki_pages (generation_id, slug);
 CREATE INDEX IF NOT EXISTS idx_wiki_user ON wiki_pages (user_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_wiki_generation ON wiki_pages (generation_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_wiki_status ON wiki_pages (user_id, status);
 CREATE INDEX IF NOT EXISTS idx_wiki_tsv ON wiki_pages USING GIN (tsv);
 -- 按被引用的 chunk id 反查页面（文档删除时定位受影响页面）
@@ -128,14 +164,20 @@ CREATE INDEX IF NOT EXISTS idx_wiki_source_chunks ON wiki_pages USING GIN (sourc
 
 -- Wiki 生成任务表：记录异步生成进度，前端轮询用（类比 documents.status）
 CREATE TABLE IF NOT EXISTS wiki_jobs (
-    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id     UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    status      TEXT NOT NULL DEFAULT 'generating',  -- generating / done / failed
-    page_total  INTEGER NOT NULL DEFAULT 0,
-    page_done   INTEGER NOT NULL DEFAULT 0,
-    error_msg   TEXT,
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+    id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id       UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    generation_id UUID REFERENCES wiki_generations(id) ON DELETE CASCADE,  -- 本次任务写入的批次
+    status        TEXT NOT NULL DEFAULT 'generating',  -- generating / done / failed
+    page_total    INTEGER NOT NULL DEFAULT 0,
+    page_done     INTEGER NOT NULL DEFAULT 0,
+    error_msg     TEXT,
+    timings       JSONB,                               -- 各阶段耗时（秒）：load/cluster/naming/pages/index/total
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- 迁移：为已有 wiki_jobs 表补耗时统计列、生成批次列（幂等）
+ALTER TABLE wiki_jobs ADD COLUMN IF NOT EXISTS timings JSONB;
+ALTER TABLE wiki_jobs ADD COLUMN IF NOT EXISTS generation_id UUID REFERENCES wiki_generations(id) ON DELETE CASCADE;
 
 CREATE INDEX IF NOT EXISTS idx_wiki_jobs_user ON wiki_jobs (user_id, created_at DESC);

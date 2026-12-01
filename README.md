@@ -19,6 +19,7 @@
 - **智能分块**：段落优先的级联降级策略（段落 → 句子 → 字符），表格原子化、图片归属、章节路径溯源
 - **解析器工厂**：按扩展名自动路由 + 单例缓存，PDF 模型只加载一次
 - **RAG 全链路**：入库（解析→分块→向量化/倒排）→ 混合召回（向量语义 + BM25 关键词 → RRF 融合）→ 重排（qwen3-rerank）→ LLM 问答（带引用来源）
+- **多轮检索改写**：有对话历史时，先用 LLM 把「历史 + 最新问题」压成自包含的检索语句（补全代词/省略主语），**只用于召回**，回答仍针对用户原话；首轮不改写，失败自动回退原问题；改写调用关闭「思考」以压低延迟（实测约 1~1.5s），`QUERY_REWRITE_ENABLED` 可关
 - **LLM Wiki 自动生成**：把分散的 chunk 按语义聚类、LLM 批量命名、逐页综合成带 `[[互链]]` 的 Markdown 知识页；每段强制标注来源 chunk，非法引用直接丢弃，页面可溯源到原始文件章节；支持全量重建、单页重写、页面关系图
 - **Wiki 问答融合（可选，默认关闭）**：`WIKI_IN_CHAT=true` 时问答在传统 chunk 检索之外追加 Wiki 页面召回，Wiki 块优先注入，回答用 `[[页面标题]]` 标注并可点击跳转；默认 `false`，问答链路只用传统检索
 - **Wiki 文档准入**：**默认全部不参与**（与文件大小无关），用户在前端文档列表逐个开启 WIKI 开关后才纳入生成；开关即时生效
@@ -443,15 +444,17 @@ retrieve 结果 → 拼接上下文 → system prompt + user query → LLM 生�
 
 - **普通模式** (`/chat`)：一次性返回完整 `{answer, sources, conversation_id, timings}`
 - **流式模式** (`/chat/stream`)：SSE 逐 token 返回，事件类型 `start` / `token` / `done` / `error`；`start` 与 `done` 均带 `timings`
-- **链路耗时**：`timings` 记录各阶段耗时（单位秒，保留 3 位小数即毫秒精度）：`embed_query_s` / `vector_search_s` / `bm25_s` / `pg_fetch_s` / `table_expand_s` / `rerank_s` / `retrieve_total_s` / `llm_ttft_s` 首字延迟 / `llm_s` 生成时长 / `total_s` 服务端总耗时；前端在回答下方渲染耗时条，并额外展示浏览器端到端耗时
+- **链路耗时**：`timings` 记录各阶段耗时（单位秒，保留 3 位小数即毫秒精度）：`rewrite_s` 多轮改写 / `embed_query_s` / `vector_search_s` / `bm25_s` / `pg_fetch_s` / `table_expand_s` / `rerank_s` / `retrieve_total_s` / `llm_ttft_s` 首字延迟 / `llm_s` 生成时长 / `total_s` 服务端总耗时；前端在回答下方渲染耗时条，并额外展示浏览器端到端耗时
 
 ```json
 {
-  "embed_query_s": 0.042, "vector_search_s": 0.002, "bm25_s": 0.003, "pg_fetch_s": 0.001,
-  "table_expand_s": 0.001, "rerank_s": 0.061, "retrieve_total_s": 0.110, "llm_ttft_s": 0.321,
-  "llm_s": 1.420, "total_s": 1.791, "cached": false
+  "rewrite_s": 0.180, "embed_query_s": 0.042, "vector_search_s": 0.002, "bm25_s": 0.003,
+  "pg_fetch_s": 0.001, "table_expand_s": 0.001, "rerank_s": 0.061, "retrieve_total_s": 0.110,
+  "llm_ttft_s": 0.321, "llm_s": 1.420, "total_s": 1.791, "cached": false
 }
 ```
+
+- **多轮检索 query 改写**：有对话历史时，先用 LLM 把「历史 + 最新问题」压成一条自包含的检索语句（补全代词与省略主语），**仅用于召回**；拼进 messages 的「用户问题」仍是用户原话，回答不会被改写串味。首轮无历史不调用；改写失败/空输出/原样返回一律回退原问题，不阻断问答。返回体的 `wiki.rewritten_query` 给出实际使用的改写结果（未改写为 `null`），`QUERY_REWRITE_ENABLED=false` 可关闭。改写调用带 `extra_body={"enable_thinking": false}`（实测从 8~10s 降到 1~1.5s），厂商不支持时自动回退普通调用且只探测一次
 
 - 缓存命中时 `cached=true`，只有 `total_s`（确实没有检索与生成）；前端会显示「缓存命中 跳过检索与生成」
 - **缓存键**：`sha256(user_id + query + use_rerank + 历史摘要)`，多轮上下文不同则不命中
@@ -489,9 +492,28 @@ retrieve 结果 → 拼接上下文 → system prompt + user query → LLM 生�
   ├─ 4. 逐页生成：并发（WIKI_CONCURRENCY=3）调 LLM，把该簇 chunk 综合成 Markdown 页面
   │       └─ 每页强制输出 paragraphs[].chunk_ids 溯源 + outgoing_links 互链白名单
   ├─ 5. 溯源校验：非法 chunk_id 引用整段丢弃；整页无有效依据则标记 failed
-  ├─ 6. 全量重建：清空该用户旧页面 + 旧 rag_wiki 向量，逐页 upsert + 批量 embed 建索引
+  ├─ 6. 写入批次：每次生成保存为独立批次（wiki_generations，标题 = 参与生成的文档名），
+  │       历史批次不再清空；逐页 upsert（generation_id 内 slug 唯一）+ 批量 embed 建索引
   └─ 7. 任务收尾：wiki_jobs 标记 done/failed，清空问答缓存
 ```
+
+> 生成结果默认全部保存：同一用户多次生成会得到多个批次，前端在 Wiki 顶部按「《文档名》· 时间 · N 页」列出，点击标题即可回看当时的页面与关系图（`?generation_id=`）。旧版本已生成的页面在升级时自动归档为「历史页面（升级前）」批次；这些旧页面的 rag_wiki 向量没有 generation_id 标签，问答召回不再命中，但页面浏览与关系图正常，重新生成一次即可重建向量。
+
+### 生成耗时统计
+
+各阶段耗时随任务写入 `wiki_jobs.timings`，`GET /wiki/status` 一并返回，前端在 Wiki 工具栏下方展示：
+
+| 字段 | 含义 |
+| --- | --- |
+| `load_s` | 载入 eligible chunk 与对应向量 |
+| `cluster_s` | 语义聚类（含超过 `WIKI_MAX_PAGES` 的合并） |
+| `naming_s` | 批量命名（1 次 LLM 调用） |
+| `pages_s` | 逐页生成（并发 LLM，含校验重试） |
+| `index_s` | 落库 + 页面向量重建 |
+| `total_s` | 任务总耗时 |
+| `pages` | 生成页面数 |
+
+生成中前端按 `created_at` 实时显示「已用 Ns」，完成（或失败）后展示上表各阶段耗时。
 
 ### 防幻觉硬约束
 
@@ -538,8 +560,9 @@ query ─┬─> chunk 混合检索（向量 + BM25 + RRF）──┐
 
 | 表           | 关键字段                                                                                       | 说明 |
 | ------------ | ---------------------------------------------------------------------------------------------- | ---- |
-| `wiki_pages` | id, user_id(FK), slug, title, summary, content_md, paragraphs(JSONB), outgoing_links(JSONB), source_chunk_ids(JSONB), status, tsv, created_at, updated_at | 每个 Wiki 页面一条；`paragraphs` 存段落级溯源，`outgoing_links` 存目标 slug，唯一索引 `(user_id, slug)` |
-| `wiki_jobs`  | id, user_id(FK), status, page_total, page_done, error_msg, created_at, updated_at              | 异步生成任务进度，同用户同时只保留一个进行中任务（重复提交自动复用） |
+| `wiki_generations` | id, user_id(FK), title, document_names(JSONB), page_count, status, error_msg, timings(JSONB), created_at | 每次生成一个批次，标题取参与生成的文档名，历史批次保留可回看 |
+| `wiki_pages` | id, user_id(FK), generation_id(FK), slug, title, summary, content_md, paragraphs(JSONB), outgoing_links(JSONB), source_chunk_ids(JSONB), status, tsv, created_at, updated_at | 每个 Wiki 页面一条；唯一索引 `(generation_id, slug)`，`paragraphs` 存段落级溯源，`outgoing_links` 存目标 slug |
+| `wiki_jobs`  | id, user_id(FK), generation_id(FK), status, page_total, page_done, error_msg, timings(JSONB), created_at, updated_at | 异步生成任务进度与各阶段耗时，同用户同时只保留一个进行中任务（重复提交自动复用） |
 
 `documents` 表新增 `file_size BIGINT` 与 `wiki_eligible BOOLEAN`（默认 `false`）。Wiki 页面向量存独立集合 `rag_wiki`（`QDRANT_WIKI_COLLECTION`），与 `rag_chunks` / `rag_images` 隔离。
 
@@ -574,13 +597,14 @@ uvicorn src.api.main:app --host 0.0.0.0 --port 8000
 | DELETE | `/documents/{id}`              | 是   | 删除文档及其向量（共享向量按引用计数安全清理）                          |
 | PUT    | `/documents/{id}`              | 是   | 热更新文档内容：multipart 上传新文件，ID 不变，后台重新入库             |
 | PATCH  | `/documents/{id}/wiki-eligible` | 是  | 切换文档是否参与 Wiki 生成，body `{"eligible": true}`                   |
-| POST   | `/wiki/generate`               | 是   | 触发当前用户 Wiki 生成（异步），已有进行中任务则复用（返回 `reused`）  |
-| GET    | `/wiki/status`                 | 是   | 最近一次生成任务状态与进度（`page_done/page_total`）                    |
-| GET    | `/wiki/pages`                  | 是   | Wiki 页面列表（侧边目录，不含正文大字段）                               |
-| GET    | `/wiki/pages/{slug}`           | 是   | 页面详情：Markdown 正文 + 段落溯源 + 引用来源（文件名/章节/原文）       |
-| POST   | `/wiki/search`                 | 是   | Wiki 站内搜索（`?query=xxx`，向量 + BM25 RRF 融合）                     |
-| GET    | `/wiki/graph`                  | 是   | 页面关系图：`nodes` + `edges`（已过滤指向不存在页面的边）               |
-| POST   | `/wiki/pages/{slug}/regenerate` | 是  | 基于该页现有来源 chunk 重写单页（不重新聚类）                           |
+| POST   | `/wiki/generate`               | 是   | 触发当前用户 Wiki 生成（异步，创建新批次），已有进行中任务则复用（返回 `reused`） |
+| GET    | `/wiki/status`                 | 是   | 最近一次生成任务状态与进度（`generation_id/generation_title/page_done/page_total`）+ 各阶段耗时 `timings` |
+| GET    | `/wiki/generations`            | 是   | 已保存的生成批次列表（标题 = 文档名，含页数/耗时/时间），供前端切换回看 |
+| GET    | `/wiki/pages`                  | 是   | 某批次的页面列表（`?generation_id=`，不传默认最近一次）                  |
+| GET    | `/wiki/pages/{slug}`           | 是   | 页面详情：Markdown 正文 + 段落溯源 + 引用来源，支持 `?generation_id=`   |
+| POST   | `/wiki/search`                 | 是   | Wiki 站内搜索（`?query=xxx&generation_id=`，向量 + BM25 RRF 融合）      |
+| GET    | `/wiki/graph`                  | 是   | 页面关系图：`nodes` + `edges`，支持 `?generation_id=`                   |
+| POST   | `/wiki/pages/{slug}/regenerate` | 是  | 基于该页现有来源 chunk 重写单页（只影响所在批次，不重新聚类）           |
 | POST   | `/retrieve`                    | 是   | `query` → 向量召回 → 重排 → 返回相关块（含来源）                        |
 | POST   | `/search/image`                | 是   | 上传图片 → 多模态向量检索相似图片（以图搜图，返回描述 + 原图路径）      |
 | POST   | `/chat`                        | 是   | `query` → 检索 → LLM 生成回答 + 引用来源，支持多轮对话                  |
@@ -601,7 +625,7 @@ uvicorn src.api.main:app --host 0.0.0.0 --port 8000
 `/users/me/avatar` 用 multipart 上传头像；登录与 `/auth/me` 响应的 `avatar_url` 带 `?v=<文件修改时间>` 版本号，头像文件存于 `data/avatars/` 并通过 `/avatars/` 静态路径访问。
 `PUT /documents/{id}` 用 multipart 上传新文件热更新文档：新文件 SHA-256 与旧内容相同则直接返回「内容未变化」；否则删除旧 chunks/向量（共享向量按引用计数保留），文档 ID 不变，状态置为 `processing` 后后台重新解析入库，前端轮询 `/documents` 即可看到进度。
 `/chat` 请求体：`{"query": "...", "use_rerank": true, "conversation_id": "可选"}`。
-`POST /wiki/generate` 返回 `{job_id, status, reused}`；`reused=true` 表示复用进行中任务，不会再重复消耗 LLM。前端应轮询 `/wiki/status` 直到 `done`/`failed`。
+`POST /wiki/generate` 返回 `{job_id, generation_id, title, status, reused}`；`reused=true` 表示复用进行中任务，不会再重复消耗 LLM。每次生成保存为独立批次，前端应轮询 `/wiki/status` 直到 `done`/`failed`，完成后用 `generation_id` 打开新批次；顶部批次标题列表来自 `/wiki/generations`。
 `/chat` 与 `/chat/stream` 响应新增 `wiki: {"used": true, "count": 2, "error": null}`；`sources` 中的 Wiki 页面项带 `"type": "wiki"` 与 `slug`，可与文档片段区分渲染。
 `WIKI_ENABLED=false` 时服务不注册任何 `/wiki/*` 路由。
 
@@ -1088,6 +1112,7 @@ docker-compose.yml    一键编排（PG + Qdrant + API）
 | `BM25_TOP_K`          | `15`   | BM25 关键词召回数量         |
 | `RERANK_TOP_N`        | `3`    | 重排后保留数量              |
 | `CHAT_HISTORY_ROUNDS` | `5`    | 多轮对话保留最近 N 轮上下文 |
+| `QUERY_REWRITE_ENABLED` | `true` | 多轮时用 LLM 改写检索 query（仅召回用，回答仍用原问题；关闭后零额外延迟） |
 | `LLM_TEMPERATURE`     | `0.2`  | 生成温度，越低越确定        |
 | `LLM_MAX_TOKENS`      | `2048` | 单次回答最大生成 token 数   |
 

@@ -485,6 +485,56 @@ input::placeholder, textarea::placeholder { color: var(--text-dim); }
   flex-shrink: 0;
 }
 .wiki-toolbar .spacer { flex: 1; }
+
+/* Wiki 生成耗时条 */
+.wiki-timings {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(255, 176, 0, 0.05);
+  font-size: 11px;
+  color: var(--text-dim);
+  flex-shrink: 0;
+}
+.wiki-timings .timing-label { color: var(--amber); font-size: 10px; letter-spacing: 1px; margin-right: 2px; }
+.wiki-timings .chip {
+  border: 1px solid var(--border);
+  padding: 1px 7px;
+  white-space: nowrap;
+}
+.wiki-timings .chip b { color: var(--text); font-weight: normal; }
+.wiki-timings .chip.total { border-color: var(--amber); }
+.wiki-timings .chip.total b { color: var(--amber); }
+
+/* Wiki 历史生成批次（标题 = 参与生成的文档名，点击回看） */
+.wiki-gens {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(100, 200, 255, 0.04);
+  font-size: 11px;
+  color: var(--text-dim);
+  flex-shrink: 0;
+}
+.wiki-gens .gens-label { color: var(--text-dim); font-size: 10px; letter-spacing: 1px; margin-right: 2px; }
+.wiki-gens .gen-chip {
+  border: 1px solid var(--border);
+  padding: 2px 8px;
+  cursor: pointer;
+  white-space: nowrap;
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.wiki-gens .gen-chip:hover { border-color: var(--amber); color: var(--text); }
+.wiki-gens .gen-chip.active { border-color: var(--amber); color: var(--amber); background: rgba(255,176,0,0.08); }
+.wiki-gens .gen-chip .gen-meta { opacity: .65; margin-left: 6px; }
 .wiki-badge {
   font-size: 10px;
   letter-spacing: 1px;
@@ -781,6 +831,8 @@ input::placeholder, textarea::placeholder { color: var(--text-dim); }
         <input type="text" id="wiki-search-input" placeholder="搜索 Wiki..." style="width:200px" onkeydown="if(event.key==='Enter')searchWikiPages()">
         <button onclick="searchWikiPages()">搜索</button>
       </div>
+      <div class="wiki-timings" id="wiki-timings" style="display:none"></div>
+      <div class="wiki-gens" id="wiki-gen-list" style="display:none"></div>
       <div class="wiki-tip">💡 建议选择 <b>内容稳定、不常更新、篇幅较小</b> 的文档参与 Wiki 生成；频繁修改或过大的文档容易产生过时、冗长的词条。</div>
       <div class="wiki-layout">
         <div class="wiki-sidebar">
@@ -904,7 +956,9 @@ async function enterApp() {
   } catch (e) { console.error(e); }
   await loadDocuments();
   await loadConversations();
+  await loadWikiGenerations();
   await loadWikiPages();
+  refreshWikiStatusOnce();  // 生成中则继续轮询；已完成则展示上次的耗时统计
 }
 
 // 上传头像
@@ -1059,14 +1113,56 @@ let wikiTitleMap = {};           // title(小写) -> slug，供 [[链接]] 跳�
 let wikiCurrentSlug = null;
 let wikiCurrentView = 'page';    // 'page' | 'graph'
 let wikiPollTimer = null;
+let wikiGenerations = [];      // 已保存的生成批次（标题列表）
+let wikiGenerationId = null;   // 当前查看的批次；null = 服务端默认（最近一次）
+
+// 拉取历史生成批次并渲染标题列表（点击切换页面与关系图）
+async function loadWikiGenerations() {
+  try {
+    const data = await api('GET', '/wiki/generations');
+    wikiGenerations = data.generations || [];
+    renderWikiGenerations();
+  } catch (e) { console.error('loadWikiGenerations', e); }
+}
+
+function renderWikiGenerations() {
+  const box = document.getElementById('wiki-gen-list');
+  if (!box) return;
+  if (!wikiGenerations.length) { box.style.display = 'none'; box.innerHTML = ''; return; }
+  const chips = wikiGenerations.map(g => {
+    const active = String(g.id) === String(wikiGenerationId) ? ' active' : '';
+    const d = g.created_at ? new Date(g.created_at) : null;
+    const meta = (d ? d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) + ' · ' : '') + (g.page_count || 0) + ' 页';
+    return `<span class="gen-chip${active}" title="${escAttr(g.title)}" onclick="selectWikiGeneration('${g.id}')">${esc(g.title)}<span class="gen-meta">${meta}</span></span>`;
+  });
+  box.innerHTML = '<span class="gens-label">// 已保存</span>' + chips.join('');
+  box.style.display = 'flex';
+}
+
+async function selectWikiGeneration(generationId) {
+  wikiGenerationId = generationId;
+  wikiCurrentSlug = null;
+  renderWikiGenerations();
+  await loadWikiPages();
+  if (wikiCurrentView === 'graph') loadWikiGraph();
+  if (wikiPages.length) selectWikiPage(wikiPages[0].slug);
+}
+
+// 兼容：当前批次 id 拼到请求参数上
+function wikiGenQuery(prefix = '?') {
+  return wikiGenerationId ? `${prefix}generation_id=${encodeURIComponent(wikiGenerationId)}` : '';
+}
 
 async function loadWikiPages() {
   try {
-    const data = await api('GET', '/wiki/pages');
+    const data = await api('GET', '/wiki/pages' + wikiGenQuery());
+    if (data.generation && !wikiGenerationId) wikiGenerationId = data.generation.id;
+    if (data.generation) renderWikiTimings(data.generation.timings);  // 回看旧批次时展示当时的耗时
     wikiPages = data.pages || [];
     wikiTitleMap = {};
     wikiPages.forEach(p => { wikiTitleMap[String(p.title).toLowerCase()] = p.slug; });
     renderWikiPageList(wikiPages);
+    renderWikiGenerations();
     updateWikiStatusText();
   } catch (e) { console.error('loadWikiPages', e); }
 }
@@ -1090,7 +1186,7 @@ async function selectWikiPage(slug) {
   wikiCurrentSlug = slug;
   renderWikiPageList(wikiPages);  // 高亮
   try {
-    const detail = await api('GET', '/wiki/pages/' + encodeURIComponent(slug));
+    const detail = await api('GET', '/wiki/pages/' + encodeURIComponent(slug) + wikiGenQuery());
     renderWikiDetail(detail);
   } catch (e) {
     document.getElementById('wiki-content').innerHTML = `<div class="wiki-empty">[!] 加载失败: ${esc(e.message)}</div>`;
@@ -1174,7 +1270,7 @@ async function gotoWikiByTitle(title) {
   if (hit) { gotoWikiSlug(hit.slug); return; }
   // 调后端搜索
   try {
-    const r = await api('POST', '/wiki/search?query=' + encodeURIComponent(title));
+    const r = await api('POST', '/wiki/search?query=' + encodeURIComponent(title) + (wikiGenerationId ? '&generation_id=' + encodeURIComponent(wikiGenerationId) : ''));
     const res = r.results || [];
     if (res.length) gotoWikiSlug(res[0].slug);
     else alert('未找到 Wiki 页面：' + title);
@@ -1224,11 +1320,18 @@ async function pollWikiStatus() {
     if (s.status === 'generating') {
       prog.style.display = 'inline-block';
       bar.style.width = pct + '%';
-      setWikiStatus(`生成中 ${s.page_done || 0}/${s.page_total || 0}`);
+      renderWikiTimings(null);  // 生成中不展示上一轮耗时，避免误读
+      const used = elapsedSince(s.created_at);
+      const suffix = used != null ? ` · 已用 ${used}s` : '';
+      const genName = s.generation_title ? `：${s.generation_title}` : '';
+      setWikiStatus(`生成中${genName} ${s.page_done || 0}/${s.page_total || 0}${suffix}`);
     } else if (s.status === 'done') {
       prog.style.display = 'none';
       stopWikiPolling();
       setWikiStatus(`生成完成（${s.page_total || 0} 页）`);
+      renderWikiTimings(s.timings);
+      if (s.generation_id) wikiGenerationId = s.generation_id;  // 切到刚生成的批次
+      await loadWikiGenerations();
       await loadWikiPages();
       if (wikiPages.length) selectWikiPage(wikiPages[0].slug);
       const btn = document.getElementById('wiki-gen-btn');
@@ -1237,14 +1340,53 @@ async function pollWikiStatus() {
       prog.style.display = 'none';
       stopWikiPolling();
       setWikiStatus('生成失败: ' + (s.error_msg || ''));
+      renderWikiTimings(s.timings);
       const btn = document.getElementById('wiki-gen-btn');
       btn.disabled = false; btn.textContent = '⚡ 生成 Wiki';
     } else {
       // idle
       prog.style.display = 'none';
+      renderWikiTimings(null);
       stopWikiPolling();
     }
   } catch (e) { /* 轮询出错忽略 */ }
+}
+
+// 进入 Wiki 页时同步一次：进行中则继续轮询，已完成则展示上次的耗时统计
+async function refreshWikiStatusOnce() {
+  try {
+    const s = await api('GET', '/wiki/status');
+    if (s.status === 'generating') startWikiPolling();
+    else if (s.status === 'done' || s.status === 'failed') renderWikiTimings(s.timings);
+  } catch (e) { /* 忽略 */ }
+}
+
+// 任务已用时长（秒）：从服务端 created_at 推算，用于生成中实时展示
+function elapsedSince(iso) {
+  const t0 = iso ? Date.parse(iso) : NaN;
+  if (isNaN(t0)) return null;
+  return Math.max(0, Math.round((Date.now() - t0) / 1000));
+}
+
+// 渲染生成耗时条：t 为服务端 wiki_jobs.timings（秒）
+function renderWikiTimings(t) {
+  const box = document.getElementById('wiki-timings');
+  if (!box) return;
+  if (!t || (t.total_s == null && t.pages_s == null && t.load_s == null)) {
+    box.style.display = 'none';
+    box.innerHTML = '';
+    return;
+  }
+  const chips = [];
+  const add = (label, val, cls) => chips.push(`<span class="chip ${cls || ''}">${label} <b>${fmtSec(val)}</b></span>`);
+  if (t.load_s != null) add('载入 chunk', t.load_s);
+  if (t.cluster_s != null) add('聚类', t.cluster_s);
+  if (t.naming_s != null) add('命名', t.naming_s);
+  if (t.pages_s != null) add('逐页生成', t.pages_s);
+  if (t.index_s != null) add('落库建索引', t.index_s);
+  if (t.total_s != null) add('总耗时', t.total_s, 'total');
+  box.innerHTML = '<span class="timing-label">// 生成耗时</span>' + chips.join('');
+  box.style.display = 'flex';
 }
 
 function setWikiStatus(msg) {
@@ -1259,7 +1401,7 @@ function updateWikiStatusText() {
 async function regenerateWikiPage(slug) {
   if (!confirm('基于现有来源 chunk 重写此页面？')) return;
   try {
-    const r = await api('POST', '/wiki/pages/' + encodeURIComponent(slug) + '/regenerate');
+    const r = await api('POST', '/wiki/pages/' + encodeURIComponent(slug) + '/regenerate' + wikiGenQuery());
     await loadWikiPages();
     await selectWikiPage(slug);
     alert('重写完成，状态: ' + r.status);
@@ -1278,7 +1420,7 @@ function toggleWikiView(view) {
 
 async function loadWikiGraph() {
   try {
-    const g = await api('GET', '/wiki/graph');
+    const g = await api('GET', '/wiki/graph' + wikiGenQuery());
     renderWikiGraph(g.nodes || [], g.edges || []);
   } catch (e) {
     document.getElementById('wiki-graph-wrap').innerHTML = `<div class="wiki-empty">[!] 加载失败: ${esc(e.message)}</div>`;
@@ -1355,7 +1497,7 @@ async function searchWikiPages() {
   const q = document.getElementById('wiki-search-input').value.trim();
   if (!q) return;
   try {
-    const r = await api('POST', '/wiki/search?query=' + encodeURIComponent(q));
+    const r = await api('POST', '/wiki/search?query=' + encodeURIComponent(q) + (wikiGenerationId ? '&generation_id=' + encodeURIComponent(wikiGenerationId) : ''));
     const res = r.results || [];
     const list = document.getElementById('wiki-page-list');
     if (!res.length) {
@@ -1446,6 +1588,7 @@ function timingHtml(t, clientSec) {
   if (t && t.cached) {
     add('缓存命中', '跳过检索与生成');
   } else if (t) {
+    if (t.rewrite_s != null) add('query 改写', fmtSec(t.rewrite_s));
     if (t.embed_query_s != null) add('向量化', fmtSec(t.embed_query_s));
     if (t.vector_search_s != null) add('向量召回', fmtSec(t.vector_search_s));
     if (t.bm25_s != null) add('BM25', fmtSec(t.bm25_s));

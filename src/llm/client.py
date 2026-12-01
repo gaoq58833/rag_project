@@ -100,11 +100,17 @@ class LLMClient:
             )
         return self._chat_client
 
-    def chat(self, messages: List[dict], temperature: Optional[float] = None, max_tokens: Optional[int] = None) -> str:
-        """对话补全，返回模型输出文本。主模型失败自动降级备用模型重试一次"""
+    def chat(self, messages: List[dict], temperature: Optional[float] = None,
+             max_tokens: Optional[int] = None,
+             extra_body: Optional[Dict[str, Any]] = None) -> str:
+        """对话补全，返回模型输出文本。主模型失败自动降级备用模型重试一次。
+
+        extra_body 透传厂商私有参数（如 DashScope 的 {"enable_thinking": False}）。
+        """
         temperature = settings.llm_temperature if temperature is None else temperature
         max_tokens = settings.llm_max_tokens if max_tokens is None else max_tokens
-        return self._chat_completion(messages, temperature, max_tokens)
+        extra = {"extra_body": extra_body} if extra_body else {}
+        return self._chat_completion(messages, temperature, max_tokens, **extra)
 
     def _chat_completion(
         self, messages: List[dict], temperature: float, max_tokens: int, **extra: Any

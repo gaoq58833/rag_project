@@ -11,9 +11,10 @@ pipeline._build_chat_messages 委托本模块组装 messages。把「Wiki 融入
 """
 import logging
 import time
-from typing import Any, Callable, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from src.config import settings
+from src.llm.query_rewrite import rewrite_query
 
 logger = logging.getLogger(__name__)
 
@@ -81,18 +82,35 @@ def build_chat_context(
     返回 (messages, all_sources, wiki_info)：
       - messages: system + history + user(上下文 + 问题)
       - all_sources: chunk 来源 + Wiki 页面来源（Wiki 项带 type="wiki"）
-      - wiki_info: {"used": bool, "count": int, "error": Optional[str]}
+      - wiki_info: {"used": bool, "count": int, "error": Optional[str], "rewritten_query": Optional[str]}
+
+    多轮改写：有历史时先用 LLM 把「历史 + 最新问题」压成自包含的检索语句，
+    仅用于召回；拼进 messages 的仍是用户原问题，保证回答针对用户真正问的内容。
     """
-    sources = retrieve_chunks(query, user_id=user_id, use_rerank=use_rerank, timings=timings)
+    retrieval_query = query
+    rewritten_query: Optional[str] = None
+    if settings.query_rewrite_enabled and history:
+        t_rw = time.perf_counter()
+        retrieval_query, changed = rewrite_query(query, history)
+        timings["rewrite_s"] = round(time.perf_counter() - t_rw, 3)
+        if changed:
+            rewritten_query = retrieval_query
+            logger.info(f"检索 query 改写：{query!r} → {retrieval_query!r}")
+        else:
+            retrieval_query = query  # 未改动/失败时确保用原问题
+
+    sources = retrieve_chunks(retrieval_query, user_id=user_id, use_rerank=use_rerank, timings=timings)
 
     wiki_pages: List[dict] = []
-    wiki_info: Dict[str, Any] = {"used": False, "count": 0, "error": None}
+    wiki_info: Dict[str, Any] = {
+        "used": False, "count": 0, "error": None, "rewritten_query": rewritten_query,
+    }
     if settings.wiki_in_chat:
         t_wiki = time.perf_counter()
         try:
             # 惰性导入：service 不依赖本模块/pipeline，避免循环；也避免启动期拉起 torch
             from src.wiki.service import retrieve_wiki
-            wiki_pages = retrieve_wiki(query, user_id, top_k=WIKI_TOP_K)
+            wiki_pages = retrieve_wiki(retrieval_query, user_id, top_k=WIKI_TOP_K)
             wiki_info["used"] = len(wiki_pages) > 0
             wiki_info["count"] = len(wiki_pages)
         except Exception as e:

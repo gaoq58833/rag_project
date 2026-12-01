@@ -43,6 +43,27 @@ def _with_wiki(enabled, fn):
         settings.wiki_in_chat = old
 
 
+def _with_rewrite(enabled, fn, rewriter=None):
+    """临时替换 query 改写函数，避免测试联网；返回 (结果, 改写调用列表)。"""
+    old_enabled = settings.query_rewrite_enabled
+    old_fn = chat_integration.rewrite_query
+    calls = []
+
+    def fake_rewrite(query, history):
+        calls.append({"query": query, "history": len(history or [])})
+        if rewriter is None:
+            return query, False
+        return rewriter(query, history)
+
+    settings.query_rewrite_enabled = enabled
+    chat_integration.rewrite_query = fake_rewrite
+    try:
+        return fn(), calls
+    finally:
+        settings.query_rewrite_enabled = old_enabled
+        chat_integration.rewrite_query = old_fn
+
+
 def case(name, fn):
     try:
         fn()
@@ -97,10 +118,11 @@ def test_build_fusion_enabled():
     wiki_service.retrieve_wiki = fake_wiki
     try:
         timings = {}
-        messages, all_sources, wiki_info = _with_wiki(True, lambda: chat_integration.build_chat_context(
+        # 本用例只验证融合，关闭改写避免依赖外部模型
+        (messages, all_sources, wiki_info), _ = _with_rewrite(False, lambda: _with_wiki(True, lambda: chat_integration.build_chat_context(
             "RNN？", "u1", [{"role": "user", "content": "hi"}], True, timings,
             retrieve_chunks, SYSTEM_PROMPT,
-        ))
+        )))
     finally:
         wiki_service.retrieve_wiki = orig
 
@@ -186,6 +208,64 @@ def test_build_wiki_only_bypasses_empty_fallback():
     assert len(all_sources) == 1 and all_sources[0]["type"] == "wiki"
 
 
+def test_build_query_rewrite_used_for_retrieval_only():
+    """多轮改写：召回用改写后的 query，送给 LLM 的用户问题仍是原话。"""
+    retrieve_chunks, chunk_calls = _make_retrieve(CHUNK_SOURCES)
+    history = [{"role": "user", "content": "混合检索的阈值是多少？"},
+               {"role": "assistant", "content": "向量 10 条 + BM25 10 条，RRF 融合。"}]
+    rewritten = "混合检索 RRF 融合对检索延迟的影响"
+
+    def rewriter(query, hist):
+        assert query == "那它对延迟的影响呢？", query
+        assert len(hist) == 2
+        return rewritten, True
+
+    timings = {}
+    (messages, _, wiki_info), rewrite_calls = _with_rewrite(
+        True,
+        lambda: _with_wiki(False, lambda: chat_integration.build_chat_context(
+            "那它对延迟的影响呢？", "u1", history, True, timings,
+            retrieve_chunks, SYSTEM_PROMPT,
+        )),
+        rewriter=rewriter,
+    )
+
+    assert len(rewrite_calls) == 1, "有历史时应调用一次改写"
+    assert chunk_calls[0]["query"] == rewritten, chunk_calls[0]["query"]
+    # 召回上下文用的是改写 query，但「用户问题」仍是原话
+    assert f"用户问题：那它对延迟的影响呢？" in messages[-1]["content"]
+    assert f"用户问题：{rewritten}" not in messages[-1]["content"]
+    assert wiki_info["rewritten_query"] == rewritten
+    assert "rewrite_s" in timings
+
+
+def test_build_query_rewrite_disabled_uses_original():
+    retrieve_chunks, chunk_calls = _make_retrieve(CHUNK_SOURCES)
+    history = [{"role": "user", "content": "上一问"}]
+    (_, _, wiki_info), rewrite_calls = _with_rewrite(
+        False,
+        lambda: _with_wiki(False, lambda: chat_integration.build_chat_context(
+            "那延迟呢", "u1", history, True, {}, retrieve_chunks, SYSTEM_PROMPT,
+        )),
+    )
+    assert rewrite_calls == [], "开关关闭时不应改写"
+    assert chunk_calls[0]["query"] == "那延迟呢"
+    assert wiki_info["rewritten_query"] is None
+
+
+def test_build_query_rewrite_no_history_skips():
+    retrieve_chunks, chunk_calls = _make_retrieve(CHUNK_SOURCES)
+    (_, _, wiki_info), rewrite_calls = _with_rewrite(
+        True,
+        lambda: _with_wiki(False, lambda: chat_integration.build_chat_context(
+            "独立问题", "u1", [], True, {}, retrieve_chunks, SYSTEM_PROMPT,
+        )),
+    )
+    assert rewrite_calls == [], "首轮无历史不调用改写"
+    assert chunk_calls[0]["query"] == "独立问题"
+    assert wiki_info["rewritten_query"] is None
+
+
 if __name__ == "__main__":
     print("== P4 Wiki 融入问答上下文测试 ==")
     results = [
@@ -195,6 +275,9 @@ if __name__ == "__main__":
         case("WIKI_IN_CHAT=false 不调用 retrieve_wiki、无 wiki 块", test_build_disabled_no_wiki_call),
         case("Wiki 检索失败：降级仅用 chunk + error 显式化 + 不崩", test_build_wiki_error_degrades),
         case("chunk 空但 Wiki 有页 → 仍产出资料（不触发兜底）", test_build_wiki_only_bypasses_empty_fallback),
+        case("多轮改写：召回用改写 query、回答用原问题、记 rewrite_s", test_build_query_rewrite_used_for_retrieval_only),
+        case("改写开关关闭 → 用原问题、不调用改写", test_build_query_rewrite_disabled_uses_original),
+        case("首轮无历史 → 不调用改写", test_build_query_rewrite_no_history_skips),
     ]
     passed = sum(results)
     print(f"\n{passed}/{len(results)} 通过")

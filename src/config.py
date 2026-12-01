@@ -75,6 +75,7 @@ class Settings:
     rerank_top_n: int = int(os.getenv("RERANK_TOP_N", "3"))
     bm25_top_k: int = int(os.getenv("BM25_TOP_K", "10"))  # BM25 关键词召回数量
     chat_history_rounds: int = int(os.getenv("CHAT_HISTORY_ROUNDS", "5"))  # 多轮对话保留最近 N 轮
+    query_rewrite_enabled: bool = os.getenv("QUERY_REWRITE_ENABLED", "true").lower() == "true"  # 多轮时用 LLM 改写检索 query（仅检索用，回答仍用原问题）
 
     # LLM 生成参数
     llm_temperature: float = float(os.getenv("LLM_TEMPERATURE", "0.2"))

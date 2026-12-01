@@ -52,8 +52,12 @@ def bm25_search(query: str, user_id: Optional[str], top_k: int = 10) -> List[Dic
     return db.query_all(sql, (tsquery, user_id, tsquery, top_k))
 
 
-def wiki_bm25_search(query: str, user_id: Optional[str], top_k: int = 10) -> List[Dict[str, Any]]:
-    """关键词召回 Wiki 页面：在 wiki_pages.tsv 上做全文检索，按 ts_rank 排序。"""
+def wiki_bm25_search(query: str, user_id: Optional[str], top_k: int = 10,
+                     generation_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    """关键词召回 Wiki 页面：在 wiki_pages.tsv 上做全文检索，按 ts_rank 排序。
+
+    generation_id 为空时不限批次（兼容旧调用）；传入时只在该批次内检索。
+    """
     tokens = tokenize(query)
     if not tokens:
         return []
@@ -63,10 +67,14 @@ def wiki_bm25_search(query: str, user_id: Optional[str], top_k: int = 10) -> Lis
                ts_rank(tsv, to_tsquery('simple', %s)) AS rank
         FROM wiki_pages
         WHERE user_id = %s AND tsv @@ to_tsquery('simple', %s)
-        ORDER BY rank DESC
-        LIMIT %s
     """
-    return db.query_all(sql, (tsquery, user_id, tsquery, top_k))
+    params: List[Any] = [tsquery, user_id, tsquery]
+    if generation_id:
+        sql += " AND generation_id = %s"
+        params.append(generation_id)
+    sql += " ORDER BY rank DESC LIMIT %s"
+    params.append(top_k)
+    return db.query_all(sql, tuple(params))
 
 
 def rrf_fuse(vector_ids: List[str], bm25_rows: List[Dict[str, Any]], k: int = 60) -> Dict[str, float]:

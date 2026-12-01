@@ -123,6 +123,16 @@ class DocumentRepository:
             (user_id,),
         )
 
+    @staticmethod
+    def list_wiki_eligible(user_id: str) -> List[Dict[str, Any]]:
+        """参与 Wiki 生成的文档（按上传时间），用于给生成批次起标题"""
+        return db.query_all(
+            """SELECT filename FROM documents
+               WHERE user_id = %s AND wiki_eligible = true
+               ORDER BY uploaded_at ASC""",
+            (user_id,),
+        )
+
 
 class ChunkRepository:
     """分块表操作"""
@@ -349,6 +359,7 @@ class WikiPageRepository:
 
     @staticmethod
     def upsert(
+        generation_id: str,
         user_id: str,
         slug: str,
         title: str,
@@ -360,16 +371,16 @@ class WikiPageRepository:
         tokens: str,
         status: str = "ready",
     ) -> str:
-        """插入或更新页面（按 user_id+slug 去重），返回 page_id。
+        """插入或更新页面（按 generation_id+slug 去重），返回 page_id。
         tokens 为 jieba 分词后的空格分隔词串，用于建立 tsv 全文索引。"""
         page_id = str(uuid.uuid4())
         sql = """
             INSERT INTO wiki_pages
-                (id, user_id, slug, title, summary, content_md, paragraphs,
+                (id, user_id, generation_id, slug, title, summary, content_md, paragraphs,
                  outgoing_links, source_chunk_ids, status, tsv)
-            VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s,
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s,
                     to_tsvector('simple', %s))
-            ON CONFLICT (user_id, slug) DO UPDATE SET
+            ON CONFLICT (generation_id, slug) DO UPDATE SET
                 title = EXCLUDED.title,
                 summary = EXCLUDED.summary,
                 content_md = EXCLUDED.content_md,
@@ -385,7 +396,7 @@ class WikiPageRepository:
         row = db.query_one(
             sql,
             (
-                page_id, user_id, slug, title, summary, content_md,
+                page_id, user_id, generation_id, slug, title, summary, content_md,
                 json.dumps(paragraphs or [], ensure_ascii=False),
                 json.dumps(outgoing_links or [], ensure_ascii=False),
                 json.dumps(source_chunk_ids or [], ensure_ascii=False),
@@ -395,46 +406,54 @@ class WikiPageRepository:
         return str(row["id"])
 
     @staticmethod
-    def get_by_slug(user_id: str, slug: str) -> Optional[Dict[str, Any]]:
+    def get_by_slug(generation_id: str, slug: str) -> Optional[Dict[str, Any]]:
         return db.query_one(
-            "SELECT * FROM wiki_pages WHERE user_id = %s AND slug = %s",
-            (user_id, slug),
+            "SELECT * FROM wiki_pages WHERE generation_id = %s AND slug = %s",
+            (generation_id, slug),
         )
 
     @staticmethod
-    def list_by_user(user_id: str) -> List[Dict[str, Any]]:
+    def list_by_generation(generation_id: str) -> List[Dict[str, Any]]:
         """页面列表（不含大字段 paragraphs/content_md），供侧边目录用"""
         return db.query_all(
             """SELECT slug, title, summary, status, updated_at
-               FROM wiki_pages WHERE user_id = %s ORDER BY updated_at DESC""",
-            (user_id,),
+               FROM wiki_pages WHERE generation_id = %s ORDER BY updated_at DESC""",
+            (generation_id,),
+        )
+
+    @staticmethod
+    def get_all_by_generation(generation_id: str) -> List[Dict[str, Any]]:
+        """取批次内全部页面完整字段（关系图/反向链接用）"""
+        return db.query_all(
+            "SELECT * FROM wiki_pages WHERE generation_id = %s ORDER BY updated_at DESC",
+            (generation_id,),
         )
 
     @staticmethod
     def get_all_by_user(user_id: str) -> List[Dict[str, Any]]:
-        """取该用户全部页面完整字段（构建关系图用）"""
+        """取该用户全部页面（评测脚本用，跨批次）"""
         return db.query_all(
             "SELECT * FROM wiki_pages WHERE user_id = %s ORDER BY updated_at DESC",
             (user_id,),
         )
 
     @staticmethod
-    def delete_by_user(user_id: str) -> int:
-        """全量重建前清空该用户旧页面"""
-        return db.execute("DELETE FROM wiki_pages WHERE user_id = %s", (user_id,))
+    def delete_by_generation(generation_id: str) -> int:
+        return db.execute("DELETE FROM wiki_pages WHERE generation_id = %s", (generation_id,))
 
     @staticmethod
-    def delete_by_slug(user_id: str, slug: str) -> int:
+    def delete_by_slug(generation_id: str, slug: str) -> int:
         return db.execute(
-            "DELETE FROM wiki_pages WHERE user_id = %s AND slug = %s",
-            (user_id, slug),
+            "DELETE FROM wiki_pages WHERE generation_id = %s AND slug = %s",
+            (generation_id, slug),
         )
 
     @staticmethod
-    def mark_failed(user_id: str, slug: str, error_msg: str) -> int:
+    def mark_failed(generation_id: str, slug: str, error_msg: str) -> int:
         return db.execute(
-            "UPDATE wiki_pages SET status = 'failed', error_msg = %s, updated_at = now() WHERE user_id = %s AND slug = %s",
-            (error_msg[:500], user_id, slug),
+            """UPDATE wiki_pages SET status = 'failed', error_msg = %s, updated_at = now()
+               WHERE generation_id = %s AND slug = %s""",
+            (error_msg[:500], generation_id, slug),
         )
 
     @staticmethod
@@ -453,18 +472,27 @@ class WikiJobRepository:
     """Wiki 生成任务表操作（异步进度跟踪）"""
 
     @staticmethod
-    def create(user_id: str, page_total: int = 0) -> str:
+    def create(user_id: str, page_total: int = 0, generation_id: Optional[str] = None) -> str:
         job_id = str(uuid.uuid4())
         db.execute(
-            "INSERT INTO wiki_jobs (id, user_id, status, page_total, page_done) VALUES (%s, %s, 'generating', %s, 0)",
-            (job_id, user_id, page_total),
+            "INSERT INTO wiki_jobs (id, user_id, generation_id, status, page_total, page_done) "
+            "VALUES (%s, %s, %s, 'generating', %s, 0)",
+            (job_id, user_id, generation_id, page_total),
         )
         return job_id
 
     @staticmethod
+    def get_by_id(job_id: str) -> Optional[Dict[str, Any]]:
+        return db.query_one("SELECT * FROM wiki_jobs WHERE id = %s", (job_id,))
+
+    @staticmethod
     def get_latest(user_id: str) -> Optional[Dict[str, Any]]:
         return db.query_one(
-            "SELECT * FROM wiki_jobs WHERE user_id = %s ORDER BY created_at DESC LIMIT 1",
+            """SELECT j.*, g.title AS generation_title
+               FROM wiki_jobs j
+               LEFT JOIN wiki_generations g ON g.id = j.generation_id
+               WHERE j.user_id = %s
+               ORDER BY j.created_at DESC LIMIT 1""",
             (user_id,),
         )
 
@@ -489,20 +517,77 @@ class WikiJobRepository:
         )
 
     @staticmethod
-    def mark_done(job_id: str, page_total: Optional[int] = None) -> int:
+    def mark_done(job_id: str, page_total: Optional[int] = None,
+                  timings: Optional[Dict[str, Any]] = None) -> int:
         if page_total is not None:
             return db.execute(
-                "UPDATE wiki_jobs SET status = 'done', page_total = %s, updated_at = now() WHERE id = %s",
-                (page_total, job_id),
+                "UPDATE wiki_jobs SET status = 'done', page_total = %s, timings = %s::jsonb, "
+                "updated_at = now() WHERE id = %s",
+                (page_total, json.dumps(timings or {}, ensure_ascii=False), job_id),
             )
         return db.execute(
-            "UPDATE wiki_jobs SET status = 'done', updated_at = now() WHERE id = %s",
-            (job_id,),
+            "UPDATE wiki_jobs SET status = 'done', timings = %s::jsonb, updated_at = now() WHERE id = %s",
+            (json.dumps(timings or {}, ensure_ascii=False), job_id),
         )
 
     @staticmethod
-    def mark_failed(job_id: str, error_msg: str) -> int:
+    def mark_failed(job_id: str, error_msg: str,
+                    timings: Optional[Dict[str, Any]] = None) -> int:
         return db.execute(
-            "UPDATE wiki_jobs SET status = 'failed', error_msg = %s, updated_at = now() WHERE id = %s",
-            (error_msg[:500], job_id),
+            "UPDATE wiki_jobs SET status = 'failed', error_msg = %s, timings = %s::jsonb, "
+            "updated_at = now() WHERE id = %s",
+            (error_msg[:500], json.dumps(timings or {}, ensure_ascii=False), job_id),
+        )
+
+
+class WikiGenerationRepository:
+    """Wiki 生成批次：每次生成保存一批页面，标题取参与生成的文档名，历史批次可回看"""
+
+    @staticmethod
+    def create(user_id: str, title: str, document_names: List[str]) -> str:
+        generation_id = str(uuid.uuid4())
+        db.execute(
+            """INSERT INTO wiki_generations (id, user_id, title, document_names, status)
+               VALUES (%s, %s, %s, %s::jsonb, 'generating')""",
+            (generation_id, user_id, title, json.dumps(document_names or [], ensure_ascii=False)),
+        )
+        return generation_id
+
+    @staticmethod
+    def get_by_id(generation_id: str) -> Optional[Dict[str, Any]]:
+        return db.query_one("SELECT * FROM wiki_generations WHERE id = %s", (generation_id,))
+
+    @staticmethod
+    def list_by_user(user_id: str) -> List[Dict[str, Any]]:
+        """批次列表（侧边「历史生成」用），新批次在前"""
+        return db.query_all(
+            """SELECT id, title, document_names, page_count, status, timings, created_at
+               FROM wiki_generations WHERE user_id = %s ORDER BY created_at DESC""",
+            (user_id,),
+        )
+
+    @staticmethod
+    def get_latest(user_id: str) -> Optional[Dict[str, Any]]:
+        """最近一个批次（默认展示）"""
+        return db.query_one(
+            "SELECT * FROM wiki_generations WHERE user_id = %s ORDER BY created_at DESC LIMIT 1",
+            (user_id,),
+        )
+
+    @staticmethod
+    def mark_done(generation_id: str, page_count: int,
+                  timings: Optional[Dict[str, Any]] = None) -> int:
+        return db.execute(
+            "UPDATE wiki_generations SET status = 'ready', page_count = %s, timings = %s::jsonb, "
+            "updated_at = now() WHERE id = %s",
+            (page_count, json.dumps(timings or {}, ensure_ascii=False), generation_id),
+        )
+
+    @staticmethod
+    def mark_failed(generation_id: str, error_msg: str,
+                    timings: Optional[Dict[str, Any]] = None) -> int:
+        return db.execute(
+            "UPDATE wiki_generations SET status = 'failed', error_msg = %s, timings = %s::jsonb, "
+            "updated_at = now() WHERE id = %s",
+            (error_msg[:500], json.dumps(timings or {}, ensure_ascii=False), generation_id),
         )

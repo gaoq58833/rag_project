@@ -6,6 +6,7 @@
 import logging
 import os
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
@@ -333,12 +334,20 @@ def generate_single_page(
 def generate_wiki(
     user_id: str,
     on_progress: Optional[Callable[[int, int], None]] = None,
+    timings: Optional[Dict[str, float]] = None,
 ) -> List[WikiPageDraft]:
     """为该用户生成 Wiki 页面草稿列表。不写库，由调用方（service/测试）决定如何落库。
 
     on_progress(done, total) 每完成一页回调一次，用于进度上报。
+    timings：传入 dict 时原地写入各阶段耗时（秒，3 位小数）：load / cluster / naming / pages。
     """
+    def mark(key: str, since: float) -> None:
+        if timings is not None:
+            timings[key] = round(time.perf_counter() - since, 3)
+
+    t_load = time.perf_counter()
     chunks = _load_eligible_chunks(user_id)
+    mark("load_s", t_load)
     if not chunks:
         logger.info(f"Wiki 生成：用户 {user_id} 无符合条件的 chunk")
         if on_progress:
@@ -349,9 +358,15 @@ def generate_wiki(
         chunks = chunks[: settings.wiki_max_chunks]
         logger.info(f"Wiki 生成：chunk 数超过上限，截取前 {settings.wiki_max_chunks} 个参与聚类")
 
+    t_cluster = time.perf_counter()
     clusters = _cluster_indices(chunks, settings.wiki_cluster_sim_threshold, settings.wiki_max_pages)
     previews = _build_previews(chunks, clusters)
+    mark("cluster_s", t_cluster)
+
+    t_naming = time.perf_counter()
     naming = _name_clusters(previews)
+    mark("naming_s", t_naming)
+
     titles = _unique_titles(naming, len(clusters))
 
     used_slugs: set = set()
@@ -364,6 +379,7 @@ def generate_wiki(
             on_progress(0, 0)
         return []
 
+    t_pages = time.perf_counter()
     done = 0
     with ThreadPoolExecutor(max_workers=settings.wiki_concurrency) as ex:
         future_map = {}
@@ -388,6 +404,7 @@ def generate_wiki(
             done += 1
             if on_progress:
                 on_progress(done, total)
+    mark("pages_s", t_pages)
 
     # 按聚类顺序返回，便于前端稳定展示
     order = {titles[idx]: idx for idx in range(len(titles))}

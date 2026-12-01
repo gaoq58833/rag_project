@@ -116,19 +116,28 @@ def _register_wiki_routes(app: FastAPI):
     async def wiki_status(current_user: dict = Depends(get_current_user)):
         job = wiki_service.get_latest_job(current_user["id"])
         if not job:
-            return {"status": "idle", "page_total": 0, "page_done": 0}
+            return {"status": "idle", "page_total": 0, "page_done": 0, "timings": {}}
         return {
             "status": job["status"],
             "page_total": job.get("page_total", 0),
             "page_done": job.get("page_done", 0),
             "error_msg": job.get("error_msg"),
+            "generation_id": str(job["generation_id"]) if job.get("generation_id") else None,
+            "generation_title": job.get("generation_title"),
+            "timings": job.get("timings") or {},  # 各阶段耗时（秒）：load/cluster/naming/pages/index/total
             "created_at": job["created_at"].isoformat() if job.get("created_at") else None,
         }
 
-    @app.get("/wiki/pages", summary="Wiki 页面列表（侧边目录）")
-    async def wiki_list_pages(current_user: dict = Depends(get_current_user)):
-        rows = wiki_service.list_pages(current_user["id"])
+    @app.get("/wiki/generations", summary="已保存的 Wiki 生成批次（按文档标题命名，可回看）")
+    async def wiki_generations(current_user: dict = Depends(get_current_user)):
+        return {"generations": wiki_service.list_generations(current_user["id"])}
+
+    @app.get("/wiki/pages", summary="Wiki 页面列表（默认最近一次生成，可指定 generation_id）")
+    async def wiki_list_pages(generation_id: Optional[str] = None,
+                              current_user: dict = Depends(get_current_user)):
+        data = wiki_service.list_pages(current_user["id"], generation_id)
         return {
+            "generation": data.get("generation"),
             "pages": [
                 {
                     "slug": r["slug"],
@@ -137,29 +146,33 @@ def _register_wiki_routes(app: FastAPI):
                     "status": r.get("status", "ready"),
                     "updated_at": r["updated_at"].isoformat() if r.get("updated_at") else None,
                 }
-                for r in rows
-            ]
+                for r in data.get("pages") or []
+            ],
         }
 
     @app.get("/wiki/pages/{slug}", summary="Wiki 页面详情（含溯源来源）")
-    async def wiki_page_detail(slug: str, current_user: dict = Depends(get_current_user)):
-        detail = wiki_service.get_page_detail(current_user["id"], slug)
+    async def wiki_page_detail(slug: str, generation_id: Optional[str] = None,
+                               current_user: dict = Depends(get_current_user)):
+        detail = wiki_service.get_page_detail(current_user["id"], slug, generation_id)
         if detail is None:
             raise HTTPException(status_code=404, detail="页面不存在")
         return detail
 
     @app.post("/wiki/search", summary="Wiki 站内搜索")
-    async def wiki_search(query: str, current_user: dict = Depends(get_current_user)):
-        return {"results": wiki_service.search_wiki(query, current_user["id"])}
+    async def wiki_search(query: str, generation_id: Optional[str] = None,
+                          current_user: dict = Depends(get_current_user)):
+        return {"results": wiki_service.search_wiki(query, current_user["id"], generation_id=generation_id)}
 
     @app.get("/wiki/graph", summary="Wiki 页面关系图数据")
-    async def wiki_graph(current_user: dict = Depends(get_current_user)):
-        return wiki_service.build_graph(current_user["id"])
+    async def wiki_graph(generation_id: Optional[str] = None,
+                         current_user: dict = Depends(get_current_user)):
+        return wiki_service.build_graph(current_user["id"], generation_id)
 
     @app.post("/wiki/pages/{slug}/regenerate", summary="重写单个 Wiki 页面（基于其来源 chunk）")
-    async def wiki_regenerate_page(slug: str, current_user: dict = Depends(get_current_user)):
+    async def wiki_regenerate_page(slug: str, generation_id: Optional[str] = None,
+                                   current_user: dict = Depends(get_current_user)):
         try:
-            return wiki_service.regenerate_page(current_user["id"], slug)
+            return wiki_service.regenerate_page(current_user["id"], slug, generation_id)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 

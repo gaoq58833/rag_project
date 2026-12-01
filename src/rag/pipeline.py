@@ -561,7 +561,7 @@ def _chat_generate(query: str, user_id: str, history: List[dict], use_rerank: bo
 
     返回值额外带 timings（各阶段耗时，秒，3 位小数）：
       - cached=True 时只有 total_s（缓存查询本身的开销）
-      - 未命中时含 embed_query_s / vector_search_s / bm25_s / pg_fetch_s /
+      - 未命中时含 rewrite_s / embed_query_s / vector_search_s / bm25_s / pg_fetch_s /
         rerank_s / retrieve_total_s / wiki_s / llm_s / total_s
     """
     t_start = time.perf_counter()
@@ -608,7 +608,8 @@ def chat(
     - 取最近 chat_history_rounds 轮历史作为多轮上下文
     - 同用户同问题+同历史 10 分钟内命中缓存，跳过检索+LLM，但仍记录消息
     - 返回：{answer, sources, wiki, conversation_id, timings}
-      wiki = {used, count, error} 标识本次是否命中 Wiki 页面（可观测信号）
+      wiki = {used, count, error, rewritten_query} 标识本次是否命中 Wiki 页面、
+             以及多轮改写后的检索 query（未改写为 None）
     """
     t_start = time.perf_counter()
 
@@ -665,11 +666,12 @@ def chat_stream(
       - {"type": "start", "conversation_id": str, "sources": list, "wiki": dict, "timings": dict}
       - {"type": "token", "content": str}  (多次)
       - {"type": "done", "wiki": dict, "timings": dict}
-    wiki = {used, count, error} 标识本次是否命中 Wiki 页面（可观测信号）。
+    wiki = {used, count, error, rewritten_query} 标识本次是否命中 Wiki 页面、
+           以及多轮改写后的检索 query（未改写为 None）。
 
-    timings（秒，3 位小数）：embed_query_s / vector_search_s / bm25_s / pg_fetch_s /
-    rerank_s / retrieve_total_s / wiki_s / llm_ttft_s（模型首字延迟）/ llm_s（生成总时长）/
-    total_s（服务端从接收到全部完成的总耗时）；缓存命中时 cached=True。
+    timings（秒，3 位小数）：rewrite_s（多轮 query 改写）/ embed_query_s / vector_search_s /
+    bm25_s / pg_fetch_s / rerank_s / retrieve_total_s / wiki_s / llm_ttft_s（模型首字延迟）/
+    llm_s（生成总时长）/ total_s（服务端从接收到全部完成的总耗时）；缓存命中时 cached=True。
     """
     t_start = time.perf_counter()
 
